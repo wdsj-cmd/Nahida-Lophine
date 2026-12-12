@@ -8,10 +8,33 @@ As part of: Purpur (https://github.com/PurpurMC/Purpur/blob/09f547de09fc5d886f18
 Licensed under: MIT (https://github.com/PurpurMC/Purpur/blob/09f547de09fc5d886f18f6d99ff389289766ec9d/LICENSE)
 
 diff --git a/net/minecraft/world/entity/npc/villager/Villager.java b/net/minecraft/world/entity/npc/villager/Villager.java
-index 086334694874fccaf7aad9d6d1dde78cfd961c3c..e77919aabbd7fb9d0a834d8c6062aff9a7b8a36c 100644
+index 086334694874fccaf7aad9d6d1dde78cfd961c3c..9eb2176b45c9606adef7f13798134b5353d53441 100644
 --- a/net/minecraft/world/entity/npc/villager/Villager.java
 +++ b/net/minecraft/world/entity/npc/villager/Villager.java
-@@ -187,6 +187,53 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+@@ -10,9 +10,11 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.function.BiPredicate;
++import java.util.stream.Collectors;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.GlobalPos;
+ import net.minecraft.core.Holder;
++import net.minecraft.core.SectionPos;
+ import net.minecraft.core.component.DataComponentGetter;
+ import net.minecraft.core.component.DataComponentType;
+ import net.minecraft.core.component.DataComponents;
+@@ -61,6 +63,10 @@ import net.minecraft.world.entity.ai.ActivityData;
+ import net.minecraft.world.entity.ai.Brain;
+ import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+ import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.entity.ai.behavior.AcquirePoi;
++import net.minecraft.world.entity.ai.behavior.AssignProfessionFromJobSite;
++import net.minecraft.world.entity.ai.behavior.ResetProfession;
++import net.minecraft.world.entity.ai.behavior.ValidateNearbyPoi;
+ import net.minecraft.world.entity.ai.behavior.VillagerGoalPackages;
+ import net.minecraft.world.entity.ai.gossip.GossipContainer;
+ import net.minecraft.world.entity.ai.gossip.GossipType;
+@@ -187,6 +193,129 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
          this.setCanPickUpLoot(true);
      }
  
@@ -19,25 +42,101 @@ index 086334694874fccaf7aad9d6d1dde78cfd961c3c..e77919aabbd7fb9d0a834d8c6062aff9
 +    private boolean isLobotomized = false; public boolean isLobotomized() { return this.isLobotomized; } // Purpur
 +    private int notLobotomizedCount = 0; // Purpur
 +
-+    private boolean checkLobotomized() {
++    private static final int LOBOTOMIZED_JOB_SEARCH_INTERVAL = 40; // Lophine - Match nearby workstations while AI is simplified
++
++    private boolean checkLobotomized(final ServerLevel level) {
 +        int interval = me.earthme.luminol.config.modules.optimizations.LobotomizeVillageConfig.villagerLobotomizeCheckInterval.get();
 +        boolean shouldCheckForTradeLocked = me.earthme.luminol.config.modules.optimizations.LobotomizeVillageConfig.villagerLobotomizeWaitUntilTradeLocked.get();
 +        if (this.notLobotomizedCount > 3) {
 +            // check half as often if not lobotomized for the last 3+ consecutive checks
 +            interval *= 2;
 +        }
-+        if (this.level().getGameTime() % interval == 0) {
++        long gameTime = level.getGameTime();
++        if (gameTime % interval == 0) {
 +            // offset Y for short blocks like dirt_path/farmland
 +            this.isLobotomized = !(shouldCheckForTradeLocked && this.getVillagerXp() == 0) && !canTravelFrom(net.minecraft.core.BlockPos.containing(this.position().x, this.getBoundingBox().minY + 0.0625D, this.position().z));
 +
 +            if (this.isLobotomized) {
 +                this.notLobotomizedCount = 0;
++                this.validateLobotomizedJobSite(level, gameTime); // Lophine - Drop invalid workstations
 +            } else {
 +                this.notLobotomizedCount++;
 +            }
 +        }
++        // Lophine start - Stagger nearby workstation searches across ticks
++        if (this.isLobotomized && (gameTime + this.getId()) % LOBOTOMIZED_JOB_SEARCH_INTERVAL == 0) {
++            this.searchLobotomizedJobSite(level, gameTime);
++        }
++        // Lophine end - Stagger nearby workstation searches across ticks
 +        return this.isLobotomized;
 +    }
++
++    // Lophine start - Maintain workstation memories while villager AI is simplified
++    private void validateLobotomizedJobSite(final ServerLevel level, final long gameTime) {
++        VillagerData data = this.getVillagerData();
++        if (this.getVillagerXp() != 0 || data.level() > 1
++            || data.profession().is(VillagerProfession.NITWIT) || data.profession().is(VillagerProfession.NONE)) {
++            return;
++        }
++
++        GlobalPos jobSite = this.getBrain().getMemory(MemoryModuleType.JOB_SITE).orElse(null);
++        if (jobSite != null && jobSite.dimension() == level.dimension() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, jobSite.pos())) {
++            ValidateNearbyPoi.create(data.profession().value().heldJobSite(), MemoryModuleType.JOB_SITE).tryStart(level, this, gameTime);
++        }
++        if (!this.getBrain().hasMemoryValue(MemoryModuleType.JOB_SITE)) {
++            ResetProfession.create().tryStart(level, this, gameTime);
++        }
++    }
++
++    private void searchLobotomizedJobSite(final ServerLevel level, final long gameTime) {
++        VillagerData data = this.getVillagerData();
++        if (this.isBaby() || this.getVillagerXp() != 0 || data.level() > 1 || !data.profession().is(VillagerProfession.NONE)) {
++            return;
++        }
++
++        Brain<Villager> brain = this.getBrain();
++        if (brain.hasMemoryValue(MemoryModuleType.JOB_SITE)) {
++            return;
++        }
++
++        PoiManager poiManager = level.getPoiManager();
++        GlobalPos potential = brain.getMemory(MemoryModuleType.POTENTIAL_JOB_SITE).orElse(null);
++        if (potential != null) {
++            if (potential.dimension() == level.dimension() && potential.pos().closerToCenterThan(this.position(), 2.0)) {
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, potential.pos())) {
++                    return;
++                }
++                if (poiManager.exists(potential.pos(), VillagerProfession.ALL_ACQUIRABLE_JOBS)) {
++                    AssignProfessionFromJobSite.create().tryStart(level, this, gameTime);
++                    return;
++                }
++            }
++            this.releasePoi(MemoryModuleType.POTENTIAL_JOB_SITE);
++            brain.eraseMemory(MemoryModuleType.POTENTIAL_JOB_SITE);
++        }
++
++        // Search only loaded, locally owned sections within the normal assignment distance.
++        SectionPos min = SectionPos.of(this.blockPosition().offset(-2, -2, -2));
++        SectionPos max = SectionPos.of(this.blockPosition().offset(2, 2, 2));
++        var sites = SectionPos.betweenClosedStream(min.x(), min.y(), min.z(), max.x(), max.y(), max.z())
++            .filter(section -> ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, section.x(), section.z()))
++            .flatMap(section -> poiManager.get(section.asLong()).stream())
++            .flatMap(section -> section.getRecords(VillagerProfession.ALL_ACQUIRABLE_JOBS, PoiManager.Occupancy.HAS_SPACE))
++            .filter(poi -> poi.getPos().closerToCenterThan(this.position(), 2.0))
++            .map(poi -> Pair.of(poi.getPoiType(), poi.getPos()))
++            .collect(Collectors.toSet());
++        var path = AcquirePoi.findPathToPois(this, sites);
++        if (path == null || !path.canReach()) {
++            return;
++        }
++
++        poiManager.take(VillagerProfession.ALL_ACQUIRABLE_JOBS, (type, pos) -> true, path.getTarget(), 0).ifPresent(pos -> {
++            brain.setMemory(MemoryModuleType.POTENTIAL_JOB_SITE, GlobalPos.of(level.dimension(), pos));
++            level.debugSynchronizers().updatePoi(pos);
++            AssignProfessionFromJobSite.create().tryStart(level, this, gameTime);
++        });
++    }
++    // Lophine end - Maintain workstation memories while villager AI is simplified
 +    // Purpur end
 +
 +    private boolean canTravelFrom(net.minecraft.core.BlockPos pos) {
@@ -65,7 +164,7 @@ index 086334694874fccaf7aad9d6d1dde78cfd961c3c..e77919aabbd7fb9d0a834d8c6062aff9
      @Override
      public Brain<Villager> getBrain() {
          return (Brain<Villager>)super.getBrain();
-@@ -252,11 +299,20 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+@@ -252,11 +381,20 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
          // Paper start - EAR 2
          this.customServerAiStep(level, false);
      }
@@ -77,7 +176,7 @@ index 086334694874fccaf7aad9d6d1dde78cfd961c3c..e77919aabbd7fb9d0a834d8c6062aff9
 +        // Purpur start
 +        if (me.earthme.luminol.config.modules.optimizations.LobotomizeVillageConfig.villagerLobotomizeEnabled.get()) {
 +            // treat as inactive if lobotomized
-+            inactive = inactive || checkLobotomized();
++            inactive = inactive || checkLobotomized(level);
 +        } else {
 +            this.isLobotomized = false;
 +        }
